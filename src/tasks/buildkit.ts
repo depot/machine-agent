@@ -13,17 +13,36 @@ import {ensureMounted, fstrim, mountExecutor, unmapBlockDevice, unmountDevice} f
 import {reportHealth} from './health'
 import {reportUsage} from './usage'
 
+// The Fly image has no container runtime, so it carries the emulator installer and the QEMU
+// binaries and registers them from here. Images that have docker keep the published installer
+// image, which registers the same handlers through a privileged container.
+async function installEmulators() {
+  try {
+    const installer = '/usr/bin/binfmt'
+    if (await pathExists(installer)) {
+      const mountPoint = '/proc/sys/fs/binfmt_misc'
+      if (!(await pathExists(`${mountPoint}/register`))) {
+        await execa('mount', ['-t', 'binfmt_misc', 'binfmt_misc', mountPoint], {stdio: 'inherit'})
+      }
+      // Await the install so buildkitd detects the emulated platforms when it starts.
+      await execa(installer, ['--install', 'all'], {stdio: 'inherit'})
+      return
+    }
+
+    execa('docker', ['run', '--privileged', '--rm', 'tonistiigi/binfmt', '--install', 'all'], {
+      stdio: 'inherit',
+    }).catch((err) => {
+      console.error(`binfmt install failed: ${err instanceof Error ? err.message : String(err)}`)
+    })
+  } catch (err) {
+    console.error(`binfmt install failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 export async function startBuildKit(message: RegisterMachineResponse, task: RegisterMachineResponse_BuildKitTask) {
   console.log('Starting BuildKit')
 
-  // Attempt to set up binfmt
-  try {
-    execa('docker', ['run', '--privileged', '--rm', 'tonistiigi/binfmt', '--install', 'all'], {stdio: 'inherit'}).catch(
-      (err) => {
-        console.error(err)
-      },
-    )
-  } catch {}
+  await installEmulators()
 
   if (task.vectorConfig) {
     try {
