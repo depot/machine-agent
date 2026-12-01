@@ -35,5 +35,10 @@ RUN mkdir -p /opt/cni/bin/ && \
     tar -C /opt/cni/bin/ -zxv
 
 
+# The Fly image has no container runtime, so machine-agent registers the emulators directly from
+# these binaries instead of running the tonistiigi/binfmt image that the bare-metal hosts run.
+COPY --from=tonistiigi/binfmt:qemu-v10.2.3 /usr/bin/ /usr/bin/
+RUN /usr/bin/binfmt --version
+
 # TODO: install vector
-# TODO: binfmt/dagger engine
+# TODO: dagger engine
