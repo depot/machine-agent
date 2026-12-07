@@ -10,6 +10,7 @@ import {
 import {pathExists} from '../utils/common'
 import {client} from '../utils/grpc'
 import {ensureMounted, fstrim, mountExecutor, unmapBlockDevice, unmountDevice} from '../utils/mounts'
+import {OutputTail, attachOutputTail, teeStderr} from '../utils/outputTail'
 import {reportHealth} from './health'
 import {reportUsage} from './usage'
 
@@ -171,10 +172,24 @@ ${task.additionalBuildkitdConfig || ''}
   }
 
   async function runBuildKit() {
+    const stderrTail = new OutputTail()
     try {
       console.log('Execing BuildKit')
-      await execa('/usr/bin/buildkitd', args, {stdio: 'inherit', signal, env})
+      // Forward stderr to the agent's stderr as before, keeping a tail so a panic
+      // or fatal error reaches Sentry. buffer: false and raw chunks keep the pipe
+      // draining whatever buildkitd writes, so it can never block on stderr.
+      const buildkitd = execa('/usr/bin/buildkitd', args, {
+        stdin: 'inherit',
+        stdout: 'inherit',
+        stderr: 'pipe',
+        buffer: false,
+        signal,
+        env,
+      })
+      teeStderr(buildkitd, stderrTail)
+      await buildkitd
     } catch (error) {
+      attachOutputTail(error, stderrTail)
       if (error instanceof Error && error.message.includes('Command failed with exit code 1')) {
         // Ignore this error, it's expected when the process is killed.
       } else if (isAbortError(error)) {
