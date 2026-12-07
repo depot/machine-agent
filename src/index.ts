@@ -11,6 +11,7 @@ import {DEPOT_CLOUD, DEPOT_CLOUD_CONNECTION_ID, DEPOT_MACHINE_AGENT_VERSION} fro
 import {getFlyToken} from './utils/fly'
 import {client} from './utils/grpc'
 import {getBase64Signature, getInstanceIdentityDocument} from './utils/imds'
+import {getOutputTail} from './utils/outputTail'
 
 Sentry.init({
   dsn: 'https://1b42edcd994c4c9398034d91ced602f0@o1152282.ingest.sentry.io/4504141762920448',
@@ -27,7 +28,10 @@ async function main() {
 
   await runRegisterLoopWithRetry({
     runLoop,
-    captureException: (error) => Sentry.captureException(error),
+    captureException: (error) => {
+      const buildkitdStderrTail = getOutputTail(error)
+      Sentry.captureException(error, buildkitdStderrTail ? {extra: {buildkitdStderrTail}} : undefined)
+    },
     logError: (error) => console.log(error),
     sleep,
   })
