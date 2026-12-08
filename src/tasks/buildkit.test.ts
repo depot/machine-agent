@@ -3,7 +3,8 @@ import {execa} from 'execa'
 import {strict as assert} from 'node:assert'
 import {test} from 'node:test'
 import {RegisterMachineResponse, RegisterMachineResponse_BuildKitTask} from '../gen/ts/depot/cloud/v3/machine_pb'
-import {buildkitEnv} from './buildkit'
+import {sleep} from '../utils/common'
+import {buildkitEnv, waitForExit} from './buildkit'
 
 const message = new RegisterMachineResponse({machineId: 'machine-1', token: 'test-token'})
 const oomFlag = 'DEPOT_BUILDKIT_PREFER_BUILD_STEP_OOM_KILL'
@@ -89,4 +90,16 @@ test('spawned processes receive the OOM flag over an inherited value and keep un
     if (previous === undefined) delete process.env[oomFlag]
     else process.env[oomFlag] = previous
   }
+})
+
+test('waitForExit waits for an aborted process that is still cleaning up', async () => {
+  const controller = new AbortController()
+  const subprocess = execa('sh', ['-c', 'trap "sleep 0.5; exit 0" TERM; sleep 10 & wait'], {signal: controller.signal})
+  await sleep(200)
+  controller.abort()
+  await assert.rejects(subprocess, {name: 'AbortError'})
+  // The execa promise has already settled, but the process is still running its TERM trap.
+  assert.equal(subprocess.exitCode, null)
+  await waitForExit(subprocess)
+  assert.equal(subprocess.exitCode, 0)
 })
