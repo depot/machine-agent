@@ -1,7 +1,10 @@
 import {isAbortError} from 'abort-controller-x'
+import {ChildProcess} from 'child_process'
+import {once} from 'events'
 import {execa} from 'execa'
 import * as fsp from 'fs/promises'
 import {onShutdown, onShutdownError} from 'node-graceful-shutdown'
+import {setTimeout as delay} from 'timers/promises'
 import {
   RegisterMachineResponse,
   RegisterMachineResponse_BuildKitTask,
@@ -171,9 +174,10 @@ ${task.additionalBuildkitdConfig || ''}
   }
 
   async function runBuildKit() {
+    console.log('Execing BuildKit')
+    const subprocess = execa('/usr/bin/buildkitd', args, {stdio: 'inherit', signal, env})
     try {
-      console.log('Execing BuildKit')
-      await execa('/usr/bin/buildkitd', args, {stdio: 'inherit', signal, env})
+      await subprocess
     } catch (error) {
       if (error instanceof Error && error.message.includes('Command failed with exit code 1')) {
         // Ignore this error, it's expected when the process is killed.
@@ -187,10 +191,18 @@ ${task.additionalBuildkitdConfig || ''}
       }
     } finally {
       controller.abort()
+      // Aborting settles the execa promise right away, while buildkitd is still running and cleaning up its
+      // mounts. Wait for it to exit so shutdown doesn't unmount paths it is still using.
+      await waitForExit(subprocess)
     }
   }
 
   const buildkit = runBuildKit()
+
+  // Both the signal handler and the main path below call shutdown once BuildKit exits; on SIGTERM they
+  // run concurrently. Share one run so they don't race to unmount the same paths.
+  let shutdownPromise: Promise<void> | undefined
+  const shutdownOnce = () => (shutdownPromise ??= shutdown(rootDir, task, headers))
 
   onShutdownError(async (error) => {
     console.error('Error shutting down:', error)
@@ -210,7 +222,7 @@ ${task.additionalBuildkitdConfig || ''}
       console.log(`BuildKit exited with error: ${error}`)
     }
 
-    await shutdown(rootDir, task, headers)
+    await shutdownOnce()
   })
 
   try {
@@ -224,7 +236,7 @@ ${task.additionalBuildkitdConfig || ''}
     }
 
     // If we have successfully stopped buildkit, we can shutdown.
-    await shutdown(rootDir, task, headers)
+    await shutdownOnce()
   } catch (error) {
     throw error
   } finally {
@@ -300,6 +312,13 @@ export function buildkitEnv(message: RegisterMachineResponse, task: RegisterMach
   }
 
   return {...env, ...task.buildkitEnv}
+}
+
+// execa escalates an aborted process from SIGTERM to SIGKILL after 5s; the timeout covers a process the kernel
+// can't reap (e.g. stuck in uninterruptible IO).
+export async function waitForExit(subprocess: ChildProcess, timeoutMs = 10_000) {
+  if (subprocess.pid === undefined || subprocess.exitCode !== null || subprocess.signalCode !== null) return
+  await Promise.race([once(subprocess, 'exit'), delay(timeoutMs, undefined, {ref: false})])
 }
 
 async function shutdown(rootDir: string, task: RegisterMachineResponse_BuildKitTask, headers: HeadersInit) {
