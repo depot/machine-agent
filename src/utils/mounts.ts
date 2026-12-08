@@ -144,7 +144,7 @@ export async function unmountDevice(path: string, seenPaths = new Set<string>())
       throw new Error(`Failed to unmount ${path} with exit code ${exitCode} : ${stderr}`)
     }
 
-    if (stderr.includes('not mounted')) {
+    if (isNotMounted(stderr)) {
       return
     }
 
@@ -160,9 +160,15 @@ export async function unmountDevice(path: string, seenPaths = new Set<string>())
   await sleep(500)
   // ... and retry the unmount.
   const {exitCode, stderr} = await execa('umount', [path], {reject: false})
-  if (exitCode !== 0) {
+  if (exitCode !== 0 && !isNotMounted(stderr)) {
     throw new Error(`Failed to unmount ${path}: ${stderr}`)
   }
+}
+
+// umount prints "not mounted" for an existing directory that is not a mount point and
+// "no mount point specified" when the path no longer exists (e.g. it was removed concurrently).
+function isNotMounted(stderr: string) {
+  return stderr.includes('not mounted') || stderr.includes('no mount point specified')
 }
 
 // Bind-mounts the BuildKit executor directory to the ephemeral disk.

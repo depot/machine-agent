@@ -192,6 +192,11 @@ ${task.additionalBuildkitdConfig || ''}
 
   const buildkit = runBuildKit()
 
+  // Both the signal handler and the main path below call shutdown once BuildKit exits; on SIGTERM they
+  // run concurrently. Share one run so they don't race to unmount the same paths.
+  let shutdownPromise: Promise<void> | undefined
+  const shutdownOnce = () => (shutdownPromise ??= shutdown(rootDir, task, headers))
+
   onShutdownError(async (error) => {
     console.error('Error shutting down:', error)
   })
@@ -210,7 +215,7 @@ ${task.additionalBuildkitdConfig || ''}
       console.log(`BuildKit exited with error: ${error}`)
     }
 
-    await shutdown(rootDir, task, headers)
+    await shutdownOnce()
   })
 
   try {
@@ -224,7 +229,7 @@ ${task.additionalBuildkitdConfig || ''}
     }
 
     // If we have successfully stopped buildkit, we can shutdown.
-    await shutdown(rootDir, task, headers)
+    await shutdownOnce()
   } catch (error) {
     throw error
   } finally {
