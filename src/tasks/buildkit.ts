@@ -10,6 +10,7 @@ import {
 import {pathExists} from '../utils/common'
 import {client} from '../utils/grpc'
 import {ensureMounted, fstrim, mountExecutor, unmapBlockDevice, unmountDevice} from '../utils/mounts'
+import {capBuildStepMemory, setBuildkitdOOMScoreAdj} from './buildkit-oom'
 import {reportHealth} from './health'
 import {reportUsage} from './usage'
 
@@ -156,24 +157,44 @@ ${task.additionalBuildkitdConfig || ''}
 
   const args = task.enableDebugLogging ? ['--debug'] : []
 
-  // Make this agent — and the buildkitd it spawns, which inherits the value —
-  // immune to the kernel OOM killer (-1000). When a RUN step exhausts memory the
-  // kernel should reap the build step (buildkit biases steps positive via
-  // oomScoreAdj), never buildkitd or this agent, so a parent always survives to
-  // report the death instead of the whole build interaction hanging. The agent
-  // runs as root, so the negative adjustment is permitted; best-effort so a
-  // non-Linux/dev environment without /proc doesn't fail the task.
+  // Keep this agent immune to the kernel OOM killer so it survives to report
+  // build failures. runBuildKit keeps inherited build steps killable and caps
+  // their cgroup. The agent runs as root, so the negative adjustment is
+  // permitted; best-effort so a non-Linux/dev environment without /proc does not
+  // fail the task.
   try {
     await fsp.writeFile('/proc/self/oom_score_adj', '-1000')
-    console.log('Set agent oom_score_adj to -1000 (buildkitd inherits)')
+    console.log('Set agent oom_score_adj to -1000')
   } catch (error) {
     console.error(`Failed to set oom_score_adj, continuing: ${error}`)
   }
 
   async function runBuildKit() {
+    let buildStepsCapped = false
+    try {
+      const memoryLimit = await capBuildStepMemory()
+      buildStepsCapped = true
+      console.log(`Capped build step memory at ${memoryLimit} bytes`)
+    } catch (error) {
+      console.error('Failed to cap build step memory, using positive OOM scores instead', error)
+    }
+
     try {
       console.log('Execing BuildKit')
-      await execa('/usr/bin/buildkitd', args, {stdio: 'inherit', signal, env})
+      const subprocess = execa('/usr/bin/buildkitd', args, {stdio: 'inherit', signal, env})
+      if (subprocess.pid !== undefined) {
+        try {
+          // Do this before buildkitd can start a step that would inherit -1000.
+          const scoreAdj = setBuildkitdOOMScoreAdj(subprocess.pid, buildStepsCapped)
+          console.log(`Set buildkitd oom_score_adj to ${scoreAdj}`)
+        } catch (error) {
+          // The child inherited -1000. Do not let it run builds with immune steps.
+          subprocess.kill('SIGKILL')
+          await subprocess.catch(() => {})
+          throw new Error('Failed to set buildkitd oom_score_adj, stopped the unsafe process', {cause: error})
+        }
+      }
+      await subprocess
     } catch (error) {
       if (error instanceof Error && error.message.includes('Command failed with exit code 1')) {
         // Ignore this error, it's expected when the process is killed.
